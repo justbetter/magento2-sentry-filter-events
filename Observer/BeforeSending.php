@@ -17,6 +17,7 @@ use Sentry\EventHint;
 class BeforeSending implements ObserverInterface
 {
     protected const CACHE_TTL = 604800;
+    protected const FAILURE_CACHE_TTL = 900;
     /**
      * @param ScopeConfigInterface $scopeConfig
      * @param Json $json
@@ -79,8 +80,12 @@ class BeforeSending implements ObserverInterface
 
     private function getDefaultMessages(): array
     {
-        if ($cachedDefaultMessages = $this->cache->load(SentryFilterEventsCache::TYPE_IDENTIFIER)) {
-            return $this->json->unserialize((string)$cachedDefaultMessages, true) ?? [];
+        $cachedDefaultMessages = $this->cache->load(SentryFilterEventsCache::TYPE_IDENTIFIER);
+        if ($cachedDefaultMessages) {
+            $messages = $this->decodeMessages((string)$cachedDefaultMessages);
+            if ($messages !== null) {
+                return $messages;
+            }
         }
 
         $url = $this->scopeConfig->getValue('sentry/event_filtering/default_messages_external_location');
@@ -93,23 +98,45 @@ class BeforeSending implements ObserverInterface
         $curl = $this->curlFactory->create();
         $curl->setOptions([
             'timeout' => 10,
-            'header' => false,
-            'verifypeer' => false
+            'header' => false
         ]);
         $curl->write(Request::METHOD_GET, $url, '1.1', []);
 
         $responseData = $curl->read();
+        $statusCode = (int)$curl->getInfo(CURLINFO_HTTP_CODE);
+        $curl->close();
 
-        if ($responseData === false || !$responseData) {
+        $messages = $statusCode === 200 && $responseData ? $this->decodeMessages((string)$responseData) : null;
+
+        if ($messages === null) {
+            $this->cache->save('[]', SentryFilterEventsCache::TYPE_IDENTIFIER, [SentryFilterEventsCache::CACHE_TAG], self::FAILURE_CACHE_TTL);
+
             return [];
         }
-        $curl->close();
+
         $this->cache->save($responseData, SentryFilterEventsCache::TYPE_IDENTIFIER, [SentryFilterEventsCache::CACHE_TAG], self::CACHE_TTL);
 
+        return $messages;
+    }
+
+    private function decodeMessages(string $data): ?array
+    {
         try {
-            return $this->json->unserialize((string)$responseData, true) ?? [];
+            $messages = $this->json->unserialize($data, true);
         } catch (InvalidArgumentException) {
-            return [];
+            return null;
         }
+
+        if (!is_array($messages) || $messages !== array_values($messages)) {
+            return null;
+        }
+
+        foreach ($messages as $message) {
+            if (!is_array($message) || !is_string($message['message'] ?? null)) {
+                return null;
+            }
+        }
+
+        return $messages;
     }
 }
